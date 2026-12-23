@@ -88,6 +88,11 @@ jobs:
           chmod +x magpie-core-arm64-android
           ls -lh magpie-core-arm64-android
           sha256sum magpie-core-arm64-android
+          # 同时发布 XZ 压缩资产（约 36MB，体积约为原内核 1/3，手机下载快 3 倍）
+          xz -6 -T0 -c magpie-core-arm64-android > magpie-core-arm64-android.xz
+          xz -t magpie-core-arm64-android.xz
+          ls -lh magpie-core-arm64-android.xz
+          sha256sum magpie-core-arm64-android.xz
 
       - name: 发布补丁内核 Release
         if: steps.up.outputs.build == '1'
@@ -103,6 +108,6 @@ jobs:
             echo
             echo "$NOTES"
           } > notes.md
-          gh release create "core-v$VERSION" magpie-core-arm64-android \
+          gh release create "core-v$VERSION" magpie-core-arm64-android magpie-core-arm64-android.xz \
             --title "Magpie 补丁内核 v${VERSION} (arm64-v8a)" \
             --notes-file notes.md
