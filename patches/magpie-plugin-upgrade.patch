@@ -103,6 +103,174 @@ index 218a511..59179b4 100644
        });
      };
      b.onkeydown = (ev) => ev.stopPropagation();
+diff --git a/internal/plugin/distcopy.go b/internal/plugin/distcopy.go
+index ba21f03..a3c19e5 100644
+--- a/internal/plugin/distcopy.go
++++ b/internal/plugin/distcopy.go
+@@ -281,3 +281,163 @@ func tarballFiles(tgz []byte) (map[string]tarFile, error) {
+ 	}
+ 	return files, nil
+ }
++
++// distPackageMeta reads a tarball in plugins/dist and says the package
++// name and version its package.json gives; empty strings when it can't.
++func distPackageMeta(file string) (name, version string) {
++	f, err := os.Open(filepath.Join(Dir(), "dist", file))
++	if err != nil {
++		return "", ""
++	}
++	defer f.Close()
++	gz, err := gzip.NewReader(f)
++	if err != nil {
++		return "", ""
++	}
++	defer gz.Close()
++	tr := tar.NewReader(gz)
++	for {
++		h, err := tr.Next()
++		if err != nil {
++			return "", ""
++		}
++		if strings.TrimPrefix(filepath.ToSlash(h.Name), "./") != "package.json" {
++			continue
++		}
++		var p struct {
++			Name    string `json:"name"`
++			Version string `json:"version"`
++		}
++		if json.NewDecoder(io.LimitReader(tr, 1<<20)).Decode(&p) != nil {
++			return "", ""
++		}
++		return p.Name, strings.TrimPrefix(p.Version, "v")
++	}
++}
++
++// distDepMatches says dep names a dist tarball whose package version is
++// want (not just any tarball: an old one is still a rollback).
++func distDepMatches(dep, want string) bool {
++	file, ok := distSpec(dep)
++	if !ok {
++		return false
++	}
++	_, v := distPackageMeta(file)
++	return v == want
++}
++
++// ensureDistFile fetches a dist-branch tarball for name@version, checks
++// it against the index's sha512, writes it into plugins/dist, and
++// returns its file name. Used to put a package.json entry back to a
++// tarball spec when it was wrongly overwritten with an npm version.
++func ensureDistFile(ctx context.Context, name, version string) (string, error) {
++	d, err := distPkg(ctx, name)
++	if err != nil {
++		return "", err
++	}
++	if d == nil {
++		return "", fmt.Errorf("the community repo's dist branch has no %s", name)
++	}
++	if version == "latest" {
++		version = d.Latest
++	}
++	v, ok := d.Versions[version]
++	if !ok {
++		return "", fmt.Errorf("the community repo's dist branch has no %s@%s", name, version)
++	}
++	if !distFile.MatchString(v.File) {
++		return "", fmt.Errorf("the community repo's dist branch names %q for %s@%s, not a tarball of its own", v.File, name, version)
++	}
++	b, err := fetchJSONFaithful(ctx, distBase+"/"+v.File, 64<<20)
++	if err != nil {
++		return "", err
++	}
++	sum := sha512.Sum512(b)
++	if got := "sha512-" + base64.StdEncoding.EncodeToString(sum[:]); got != v.Integrity {
++		return "", fmt.Errorf("%s from the community repo's dist branch isn't the tarball its index names (sha512 %s, not %s)", v.File, got, v.Integrity)
++	}
++	dir := filepath.Join(Dir(), "dist")
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		return "", err
++	}
++	file := path.Base(v.File)
++	tmp, err := os.CreateTemp(dir, file+".*")
++	if err != nil {
++		return "", err
++	}
++	_, werr := tmp.Write(b)
++	if cerr := tmp.Close(); werr == nil {
++		werr = cerr
++	}
++	if werr == nil {
++		werr = os.Rename(tmp.Name(), filepath.Join(dir, file))
++	}
++	if werr != nil {
++		os.Remove(tmp.Name())
++		return "", werr
++	}
++	return file, nil
++}
++
++// healDistDeps puts package.json entries that v2.47 overwrote with an
++// exact npm version back to their dist tarball specs. Such packages are
++// on the community repo's dist branch and not on npm (nor npmmirror), so
++// any later bun add/update resolving the workspace fails with 404.
++// installMu held.
++func healDistDeps(ctx context.Context) {
++	pj := filepath.Join(Dir(), "package.json")
++	b, err := os.ReadFile(pj)
++	if err != nil {
++		return
++	}
++	var doc struct {
++		Dependencies map[string]string `json:"dependencies"`
++	}
++	if json.Unmarshal(b, &doc) != nil || len(doc.Dependencies) == 0 {
++		return
++	}
++	local := map[string]string{}
++	if ents, err := os.ReadDir(filepath.Join(Dir(), "dist")); err == nil {
++		for _, e := range ents {
++			if e.IsDir() || !strings.HasSuffix(e.Name(), ".tgz") {
++				continue
++			}
++			n, v := distPackageMeta(e.Name())
++			if n != "" && v != "" {
++				if _, ok := local[n+"@"+v]; !ok {
++					local[n+"@"+v] = e.Name()
++				}
++			}
++		}
++	}
++	fix := map[string]string{}
++	for name, dep := range doc.Dependencies {
++		if _, ok := distSpec(dep); ok {
++			continue
++		}
++		if !exactVersion.MatchString(dep) {
++			continue
++		}
++		if file, ok := local[name+"@"+dep]; ok {
++			fix[name] = "./dist/" + file
++			continue
++		}
++		if !strings.HasPrefix(name, "@magpie-community/") {
++			continue
++		}
++		file, ferr := ensureDistFile(ctx, name, dep)
++		if ferr != nil {
++			log.Printf("plugins: %s@%s is an exact version in plugins/package.json but not on npm; fetching its dist tarball: %v", name, dep, ferr)
++			continue
++		}
++		fix[name] = "./dist/" + file
++	}
++	if len(fix) == 0 {
++		return
++	}
++	if err := setDeps(fix); err != nil {
++		log.Printf("plugins: restoring dist tarball specs in plugins/package.json: %v", err)
++		return
++	}
++	log.Printf("plugins: restored %d dist tarball deps in plugins/package.json (were exact npm versions that 404)", len(fix))
++}
 diff --git a/internal/plugin/leftover.go b/internal/plugin/leftover.go
 index 7eb3b60..da52b2f 100644
 --- a/internal/plugin/leftover.go
@@ -116,7 +284,7 @@ index 7eb3b60..da52b2f 100644
  
  // bunPkgName is a package's name as Bun writes it in a message.
 diff --git a/internal/plugin/market.go b/internal/plugin/market.go
-index 90f01eb..98f0278 100644
+index 90f01eb..6467045 100644
 --- a/internal/plugin/market.go
 +++ b/internal/plugin/market.go
 @@ -7,6 +7,7 @@ import (
@@ -151,7 +319,7 @@ index 90f01eb..98f0278 100644
  // Upgrade installs the newest version of one plugin: npm's, or its git
  // repository's commit now. One bun won't install says why.
  func Upgrade(ctx context.Context, name string) error {
-@@ -1527,10 +1545,98 @@ func Upgrade(ctx context.Context, name string) error {
+@@ -1527,10 +1545,107 @@ func Upgrade(ctx context.Context, name string) error {
  			return err
  		}
  		if Name(e.Spec) == name && !IsPath(e.Spec) {
@@ -197,6 +365,7 @@ index 90f01eb..98f0278 100644
 +					others = append(others, pinned{o.Spec, Name(o.Spec), ver})
 +				}
 +			}
++			beforeDeps, _ := pkgDeps()
 +			if _, err := add(ctx, name, v); err != nil {
 +				return err
 +			}
@@ -237,9 +406,17 @@ index 90f01eb..98f0278 100644
 +			if deps, derr := pkgDeps(); derr == nil {
 +				fix := map[string]string{}
 +				for _, o := range others {
-+					if now, ok := deps[o.name]; ok && now != o.ver {
-+						fix[o.name] = o.ver
++					now, ok := deps[o.name]
++					if ok && (now == o.ver || func() bool { _, d := distSpec(now); return d }()) {
++						continue
 +					}
++					if bd, had := beforeDeps[o.name]; had {
++						if _, isDist := distSpec(bd); isDist {
++							fix[o.name] = bd
++							continue
++						}
++					}
++					fix[o.name] = o.ver
 +				}
 +				if len(fix) > 0 {
 +					if serr := setDeps(fix); serr != nil {
@@ -255,10 +432,18 @@ index 90f01eb..98f0278 100644
  	}
  	return fmt.Errorf("no plugin %q", name)
 diff --git a/internal/plugin/store.go b/internal/plugin/store.go
-index 6013f6c..07b1988 100644
+index 6013f6c..3e8d44a 100644
 --- a/internal/plugin/store.go
 +++ b/internal/plugin/store.go
-@@ -1447,9 +1447,42 @@ func installOnce(ctx context.Context, spec string) error {
+@@ -1409,6 +1409,7 @@ func installOnce(ctx context.Context, spec string) error {
+ 	// before (#2954)
+ 	_ = refreshGitCache(ctx, spec)
+ 	mendDist(ctx, bun)
++	healDistDeps(ctx)
+ 	before := depsNow()
+ 	err = bunAdd(ctx, bun, spec)
+ 	// npm's newest is asked of npm's own registry beside npmmirror
+@@ -1447,9 +1448,56 @@ func installOnce(ctx context.Context, spec string) error {
  	// (never over a copy of its own that isn't whole: Bun said
  	// "installed" over it, and may have exited 0)
  	if err != nil && !errors.Is(err, errDistPartial) && othersFailed(err, spec, want) {
@@ -276,29 +461,56 @@ index 6013f6c..07b1988 100644
 +	if err == nil && want != "" {
 +		pkg := Name(spec)
 +		deps, derr := pkgDeps()
-+		if derr != nil || deps[pkg] != want {
++		dep := deps[pkg]
++		if derr != nil || (dep != want && !distDepMatches(dep, want)) {
 +			// Bun 1.4.2 on Android can link pkg@want into node_modules and
 +			// exit without writing pkg into plugins/package.json (a
 +			// failure on another package can also be swallowed above as
 +			// othersFailed). package.json stays at the old version -- the
 +			// basis of the next bun add -- so the next add puts the old
 +			// version back, or the UI still shows the old one. The bytes
-+			// installed are already want, so write that exact version
-+			// into package.json here.
++			// installed are already want, so write it into package.json.
++			// A package installed from a community dist tarball keeps its
++			// ./dist/*.tgz spec: it isn't on npm, and writing a bare
++			// version there makes every later bun add/update 404.
 +			if v, known := installedVersion(pkg); known && v == want {
-+				if serr := setDeps(map[string]string{pkg: want}); serr == nil {
-+					log.Printf("plugins: %s@%s is in node_modules; wrote %s into plugins/package.json", pkg, want, want)
-+				} else {
-+					log.Printf("plugins: %s@%s is in node_modules; writing it into plugins/package.json: %v", pkg, want, serr)
++				if _, isDist := distSpec(dep); !isDist {
++					if serr := setDeps(map[string]string{pkg: want}); serr == nil {
++						log.Printf("plugins: %s@%s is in node_modules; wrote %s into plugins/package.json", pkg, want, want)
++					} else {
++						log.Printf("plugins: %s@%s is in node_modules; writing it into plugins/package.json: %v", pkg, want, serr)
++					}
++				} else if file, ok := distSpec(dep); ok {
++					_, fv := distPackageMeta(file)
++					if fv != want {
++						if nf, nerr := ensureDistFile(ctx, pkg, want); nerr == nil {
++							if serr := setDeps(map[string]string{pkg: "./dist/" + nf}); serr != nil {
++								log.Printf("plugins: %s@%s is in node_modules; writing its dist tarball into plugins/package.json: %v", pkg, want, serr)
++							}
++						}
++					}
 +				}
 +			}
 +			deps, derr = pkgDeps()
 +		}
-+		if derr != nil || deps[pkg] != want {
-+			nowDep := deps[pkg]
-+			err = fmt.Errorf("bun add %s: plugins/package.json still names %s as %q after installing %s", spec, pkg, nowDep, want)
++		dep = deps[pkg]
++		if derr != nil || (dep != want && !distDepMatches(dep, want)) {
++			err = fmt.Errorf("bun add %s: plugins/package.json still names %s as %q after installing %s", spec, pkg, dep, want)
 +		}
 +	}
  	if err != nil {
  		// nothing of a failed add stays: a dependency left in package.json
  		// is installed again at every bun command, and no plugin lists it
+@@ -1674,6 +1722,12 @@ func reinstall(ctx context.Context, spec string) error {
+ 	// can only resolve through a clone whose refs are current: without
+ 	// the fetch it re-resolved the commit the lock already had and still
+ 	// said it had installed
++	// v2.47 could leave exact npm versions for packages that only exist
++	// on the community dist branch; heal them before bun update resolves
++	// the whole workspace (otherwise it stops on their 404).
++	installMu.Lock()
++	healDistDeps(ctx)
++	installMu.Unlock()
+ 	if err := refreshGitCache(ctx, spec); err != nil {
+ 		return err
+ 	}
