@@ -116,7 +116,7 @@ index 7eb3b60..da52b2f 100644
  
  // bunPkgName is a package's name as Bun writes it in a message.
 diff --git a/internal/plugin/market.go b/internal/plugin/market.go
-index 90f01eb..e66fdd0 100644
+index 90f01eb..98f0278 100644
 --- a/internal/plugin/market.go
 +++ b/internal/plugin/market.go
 @@ -7,6 +7,7 @@ import (
@@ -151,7 +151,7 @@ index 90f01eb..e66fdd0 100644
  // Upgrade installs the newest version of one plugin: npm's, or its git
  // repository's commit now. One bun won't install says why.
  func Upgrade(ctx context.Context, name string) error {
-@@ -1527,10 +1545,77 @@ func Upgrade(ctx context.Context, name string) error {
+@@ -1527,10 +1545,98 @@ func Upgrade(ctx context.Context, name string) error {
  			return err
  		}
  		if Name(e.Spec) == name && !IsPath(e.Spec) {
@@ -211,10 +211,14 @@ index 90f01eb..e66fdd0 100644
 +			var fixedSpecs []string
 +			for _, o := range others {
 +				now := Installed(o.spec)
-+				if now == "" || !update.Newer(o.ver, now) {
++				if now != "" && !update.Newer(o.ver, now) {
 +					continue
 +				}
-+				log.Printf("plugins: %s 从 %s 被降回 %s（本次更新 %s 时），正在重装修复", o.name, o.ver, now, name)
++				if now == "" {
++					log.Printf("plugins: %s 在本次更新 %s 时不见了，正在重装修复", o.name, name)
++				} else {
++					log.Printf("plugins: %s 从 %s 被降回 %s（本次更新 %s 时），正在重装修复", o.name, o.ver, now, name)
++				}
 +				if rerr := install(ctx, o.name+"@"+o.ver); rerr != nil {
 +					log.Printf("plugins: 重装 %s@%s 失败：%v", o.name, o.ver, rerr)
 +				}
@@ -226,6 +230,23 @@ index 90f01eb..e66fdd0 100644
 +				}
 +				fixedSpecs = append(fixedSpecs, o.spec)
 +			}
++			// package.json is what the next bun add reads before its lock:
++			// if this add rewrote another plugin's dependency back to an
++			// older version while node_modules kept the new one, put the
++			// new version back so the next update can't roll it back.
++			if deps, derr := pkgDeps(); derr == nil {
++				fix := map[string]string{}
++				for _, o := range others {
++					if now, ok := deps[o.name]; ok && now != o.ver {
++						fix[o.name] = o.ver
++					}
++				}
++				if len(fix) > 0 {
++					if serr := setDeps(fix); serr != nil {
++						log.Printf("plugins: restoring other plugins in plugins/package.json: %v", serr)
++					}
++				}
++			}
 +			if len(fixedSpecs) > 0 {
 +				RestartFor(fixedSpecs...)
 +			}
@@ -234,49 +255,50 @@ index 90f01eb..e66fdd0 100644
  	}
  	return fmt.Errorf("no plugin %q", name)
 diff --git a/internal/plugin/store.go b/internal/plugin/store.go
-index 6013f6c..52abe72 100644
+index 6013f6c..07b1988 100644
 --- a/internal/plugin/store.go
 +++ b/internal/plugin/store.go
-@@ -1447,8 +1447,40 @@ func installOnce(ctx context.Context, spec string) error {
+@@ -1447,9 +1447,42 @@ func installOnce(ctx context.Context, spec string) error {
  	// (never over a copy of its own that isn't whole: Bun said
  	// "installed" over it, and may have exited 0)
  	if err != nil && !errors.Is(err, errDistPartial) && othersFailed(err, spec, want) {
 -		log.Printf("plugins: %s installed; Bun couldn't install %s: %v", spec, strings.Join(failedOf(err), ", "), err)
--		err = nil
-+		// Bun 1.4.2 can link spec's package into node_modules and then fail
-+		// on another package before writing package.json/bun.lock. Ignoring
-+		// that failure leaves package.json at spec's old version, and the
-+		// next bun add silently puts the old version back (an updated plugin
-+		// "needs update" again). Take the failed other packages out of
-+		// plugins/package.json -- they stay listed in plugins.json and are
-+		// installed again once they can be -- and try once more so spec's
-+		// new version is really written down.
-+		var bad []string
-+		for _, n := range failedOf(err) {
-+			if n != "" && n != Name(spec) {
-+				bad = append(bad, n)
-+			}
-+		}
-+		if len(bad) > 0 && dropDeps(bad...) == nil {
-+			log.Printf("plugins: %s installed; dropped broken %s from plugins/package.json and retrying: %v", spec, strings.Join(bad, ", "), err)
-+			rerr := bunAdd(ctx, bun, spec)
-+			if rerr == nil {
-+				err = nil
-+			} else {
-+				err = rerr
-+			}
-+		} else {
-+			log.Printf("plugins: %s installed; Bun couldn't install %s: %v", spec, strings.Join(failedOf(err), ", "), err)
-+			err = nil
-+		}
-+	}
++		// Bun linked spec's package into node_modules, then failed on
++		// another installed plugin before writing package.json/bun.lock.
++		// Do not drop that other plugin from plugins/package.json: doing
++		// so makes it vanish on the next add/restart (the plugin updated
++		// before this one rolling back). Keep it listed; the check below
++		// writes spec's exact version into package.json itself, so the
++		// next add reads it and keeps it instead of rolling back.
++		log.Printf("plugins: %s installed; Bun couldn't install %s: %v (other plugins left in plugins/package.json; writing %s into it)", spec, strings.Join(failedOf(err), ", "), err, spec)
+ 		err = nil
+ 	}
 +	if err == nil && want != "" {
 +		pkg := Name(spec)
 +		deps, derr := pkgDeps()
-+		nowDep := deps[pkg]
-+		if derr != nil || nowDep == "" || nowDep == before.deps[pkg] {
++		if derr != nil || deps[pkg] != want {
++			// Bun 1.4.2 on Android can link pkg@want into node_modules and
++			// exit without writing pkg into plugins/package.json (a
++			// failure on another package can also be swallowed above as
++			// othersFailed). package.json stays at the old version -- the
++			// basis of the next bun add -- so the next add puts the old
++			// version back, or the UI still shows the old one. The bytes
++			// installed are already want, so write that exact version
++			// into package.json here.
++			if v, known := installedVersion(pkg); known && v == want {
++				if serr := setDeps(map[string]string{pkg: want}); serr == nil {
++					log.Printf("plugins: %s@%s is in node_modules; wrote %s into plugins/package.json", pkg, want, want)
++				} else {
++					log.Printf("plugins: %s@%s is in node_modules; writing it into plugins/package.json: %v", pkg, want, serr)
++				}
++			}
++			deps, derr = pkgDeps()
++		}
++		if derr != nil || deps[pkg] != want {
++			nowDep := deps[pkg]
 +			err = fmt.Errorf("bun add %s: plugins/package.json still names %s as %q after installing %s", spec, pkg, nowDep, want)
 +		}
- 	}
++	}
  	if err != nil {
  		// nothing of a failed add stays: a dependency left in package.json
+ 		// is installed again at every bun command, and no plugin lists it

@@ -5,6 +5,12 @@ on:
     # 每 15 分钟检查一次上游是否发了新版本，自动构建带外壳补丁的内核 Release（core-vX）
     - cron: '*/15 * * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: '强制重建并替换已存在的 core-v<版本> Release'
+        required: false
+        default: false
+        type: boolean
   push:
     paths:
       - 'patches/magpie-plugin-upgrade.patch'
@@ -39,9 +45,10 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-          if [ -n "$COMMIT" ] && ! gh release view "core-v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          FORCE="${{ github.event.inputs.force }}"
+          if [ -n "$COMMIT" ] && { ! gh release view "core-v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || [ "$FORCE" = "true" ]; }; then
             echo "build=1" >> "$GITHUB_OUTPUT"
-            echo "需要构建补丁内核 $VERSION ($COMMIT)"
+            echo "需要构建补丁内核 $VERSION ($COMMIT) force=$FORCE"
           else
             echo "build=0" >> "$GITHUB_OUTPUT"
             echo "跳过：已发布或上游标签尚未出现（version=$VERSION commit=${COMMIT:-none}）"
