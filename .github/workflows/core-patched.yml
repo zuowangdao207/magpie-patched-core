@@ -115,6 +115,10 @@ jobs:
             echo
             echo "$NOTES"
           } > notes.md
+          if gh release view "core-v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "core-v$VERSION" -R "$GITHUB_REPOSITORY" -y --cleanup-tag
+            sleep 2
+          fi
           gh release create "core-v$VERSION" magpie-core-arm64-android magpie-core-arm64-android.xz \
             --title "Magpie 补丁内核 v${VERSION} (arm64-v8a)" \
             --notes-file notes.md
