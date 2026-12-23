@@ -88,7 +88,7 @@ jobs:
           cd ..
           # 补丁标记必须全部在，缺失就让构建失败，绝不发布不带补丁的内核
           (strings magpie-core-arm64-android | grep -q "npmNewest" && \
-           strings magpie-core-arm64-android | grep -q "dropped broken" && \
+           strings magpie-core-arm64-android | grep -q "is in node_modules; wrote" && \
            strings magpie-core-arm64-android | grep -q "MAGPIE_SHELL_BUILD" && \
            strings magpie-core-arm64-android | grep -q "no-store, no-cache, must-revalidate" && \
            grep -aq "更新没有生效" magpie-core-arm64-android) || { echo "ERROR: plugin upgrade patch missing from built core"; exit 1; }
