@@ -57,7 +57,7 @@ jobs:
       - uses: actions/setup-go@v5
         if: steps.up.outputs.build == '1'
         with:
-          go-version: '1.27.x'
+          go-version: '1.26.12'
           cache: false
 
       - name: 下载 NDK r26d
