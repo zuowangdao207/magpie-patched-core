@@ -83,7 +83,7 @@ jobs:
           CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" \
           CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
           go build -tags "nogui packedassets" -trimpath \
-            -ldflags="-s -w -X main.version=${{ steps.up.outputs.version }}" \
+            -ldflags="-s -w -checklinkname=0 -X main.version=${{ steps.up.outputs.version }}" \
             -o ../magpie-core-arm64-android .
           cd ..
           # 补丁标记必须全部在，缺失就让构建失败，绝不发布不带补丁的内核
