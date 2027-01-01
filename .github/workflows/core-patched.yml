@@ -58,11 +58,7 @@ jobs:
             echo "===== [$(date -u +%FT%TZ)] 查询上游最新版本 ====="
             ERR=$(mktemp)
             VERSION=$(curl -fsSL --max-time 20 -A 'magpie-core-watcher' https://usemagpie.ai/api/latest 2>"$ERR" \
-              | python3 -c 'import json,sys
-try:
-  print(str(json.load(sys.stdin).get("version","")).strip())
-except Exception:
-  print("")' 2>>"$ERR")
+              | python3 -c "import json,sys; print(str(json.load(sys.stdin).get('version','')).strip())" 2>>"$ERR")
             if [ -z "$VERSION" ]; then
               echo "::warning title=上游版本检查失败::$(tr '\n' ' ' < "$ERR" | cut -c1-300)"
               rm -f "$ERR"
@@ -138,9 +134,7 @@ except Exception:
               ls -lh out/magpie-core-arm64-android.xz
               sha256sum out/magpie-core-arm64-android.xz
               NOTES=$(curl -fsSL --max-time 20 https://usemagpie.ai/api/latest 2>/dev/null \
-                | python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("notes",""))
-except Exception: pass' || true)
+                | python3 -c "import json,sys; print(json.load(sys.stdin).get('notes',''))" 2>/dev/null || true)
               {
                 echo "Magpie Android 外壳自动构建的补丁内核 v$VERSION（上游 yetone/magpie $COMMIT），仅 arm64-v8a。"
                 echo "已包含 magpie-plugin-upgrade 补丁，外壳「下载并安装」直接下载此资产。"
