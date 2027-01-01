@@ -131,7 +131,7 @@ index ba21f03f..a3c19e52 100644
 +		if err != nil {
 +			return "", ""
 +		}
-+		if strings.TrimPrefix(filepath.ToSlash(h.Name), "./") != "package.json" {
++		if n := strings.TrimPrefix(filepath.ToSlash(h.Name), "./"); n != "package.json" && n != "package/package.json" {
 +			continue
 +		}
 +		var p struct {
