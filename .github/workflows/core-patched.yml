@@ -2,12 +2,12 @@ name: Build patched magpie core (arm64-v8a)
 
 on:
   schedule:
-    # 每 15 分钟检查一次上游是否发了新版本，自动构建带外壳补丁的内核 Release（core-vX）
-    - cron: '*/15 * * * *'
+    # 仅用于给持续监听任务排队续期；GitHub 的 cron 可能被大幅延迟
+    - cron: '*/10 * * * *'
   workflow_dispatch:
     inputs:
       force:
-        description: '强制重建并替换已存在的 core-v<版本> Release'
+        description: '强制重建当前上游版本并替换已存在的 core-v<版本> Release'
         required: false
         default: false
         type: boolean
@@ -19,106 +19,158 @@ on:
 permissions:
   contents: write
 
+# 只允许一个监听任务在跑，并保留一个排队任务：当前任务到 6 小时上限退出后，排队任务立即接续
 concurrency:
-  group: patched-core
+  group: patched-core-watch
   cancel-in-progress: false
 
 jobs:
-  build-core:
+  watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # GitHub 托管 runner 单个 job 上限 6 小时；留足余量给收尾
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
-      - name: 检查上游最新版本与是否已发布
-        id: up
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          VERSION=$(curl -fsSL https://usemagpie.ai/api/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['version'].strip())")
-          [ -n "$VERSION" ]
-          TAG="v$VERSION"
-          COMMIT=$(git ls-remote https://github.com/yetone/magpie.git "refs/tags/$TAG^{}" | awk '{print $1}' | head -1)
-          if [ -z "$COMMIT" ]; then
-            COMMIT=$(git ls-remote https://github.com/yetone/magpie.git "refs/tags/$TAG" | awk '{print $1}' | head -1)
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-          FORCE="${{ github.event.inputs.force }}"
-          if [ -n "$COMMIT" ] && { ! gh release view "core-v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || [ "$FORCE" = "true" ]; }; then
-            echo "build=1" >> "$GITHUB_OUTPUT"
-            echo "需要构建补丁内核 $VERSION ($COMMIT) force=$FORCE"
-          else
-            echo "build=0" >> "$GITHUB_OUTPUT"
-            echo "跳过：已发布或上游标签尚未出现（version=$VERSION commit=${COMMIT:-none}）"
-          fi
-
       - uses: actions/setup-go@v5
-        if: steps.up.outputs.build == '1'
         with:
           go-version: '1.26.12'
           cache: false
 
       - name: 下载 NDK r26d
-        if: steps.up.outputs.build == '1'
         run: |
           curl -fsSL -o ndk.zip https://dl.google.com/android/repository/android-ndk-r26d-linux.zip
           unzip -q ndk.zip
           echo "NDK=$PWD/android-ndk-r26d" >> "$GITHUB_ENV"
 
-      - name: 拉取上游并打补丁编译 arm64 内核
-        if: steps.up.outputs.build == '1'
-        run: |
-          set -e
-          mkdir upstream && cd upstream
-          git init -q
-          git remote add origin https://github.com/yetone/magpie.git
-          git fetch -q --depth 1 origin "${{ steps.up.outputs.commit }}"
-          git checkout -q FETCH_HEAD
-          git log -1 --format='%H %ci %s'
-          # 修复上游 plugin.Upgrade 假成功/连续更新降级等问题的外壳补丁
-          git apply ../patches/magpie-plugin-upgrade.patch
-          make assets-pack
-          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" \
-          CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
-          go build -tags "nogui packedassets" -trimpath \
-            -ldflags="-s -w -checklinkname=0 -X main.version=${{ steps.up.outputs.version }}" \
-            -o ../magpie-core-arm64-android .
-          cd ..
-          # 补丁标记必须全部在，缺失就让构建失败，绝不发布不带补丁的内核
-          (strings magpie-core-arm64-android | grep -q "npmNewest" && \
-           strings magpie-core-arm64-android | grep -q "is in node_modules; wrote" && \
-           strings magpie-core-arm64-android | grep -q "MAGPIE_SHELL_BUILD" && \
-           strings magpie-core-arm64-android | grep -q "no-store, no-cache, must-revalidate" && \
-           grep -aq "更新没有生效" magpie-core-arm64-android) || { echo "ERROR: plugin upgrade patch missing from built core"; exit 1; }
-          chmod +x magpie-core-arm64-android
-          ls -lh magpie-core-arm64-android
-          sha256sum magpie-core-arm64-android
-          # 同时发布 XZ 压缩资产（约 36MB，体积约为原内核 1/3，手机下载快 3 倍）
-          xz -6 -T0 -c magpie-core-arm64-android > magpie-core-arm64-android.xz
-          xz -t magpie-core-arm64-android.xz
-          ls -lh magpie-core-arm64-android.xz
-          sha256sum magpie-core-arm64-android.xz
-
-      - name: 发布补丁内核 Release
-        if: steps.up.outputs.build == '1'
+      - name: 持续监听上游通道并构建补丁内核
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ github.event.inputs.force }}
         run: |
-          set -e
-          VERSION="${{ steps.up.outputs.version }}"
-          NOTES=$(curl -fsSL https://usemagpie.ai/api/latest | python3 -c "import json,sys; print(json.load(sys.stdin).get('notes',''))")
-          {
-            echo "Magpie Android 外壳自动构建的补丁内核 v${VERSION}（上游 yetone/magpie ${{ steps.up.outputs.commit }}），仅 arm64-v8a。"
-            echo "已包含 magpie-plugin-upgrade 补丁，外壳「下载并安装」直接下载此资产。"
-            echo
-            echo "$NOTES"
-          } > notes.md
-          if gh release view "core-v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release delete "core-v$VERSION" -R "$GITHUB_REPOSITORY" -y --cleanup-tag
-            sleep 2
-          fi
-          gh release create "core-v$VERSION" magpie-core-arm64-android magpie-core-arm64-android.xz \
-            --title "Magpie 补丁内核 v${VERSION} (arm64-v8a)" \
-            --notes-file notes.md
+          set -u
+          # 约 5 小时 45 分钟；上游一发布新版本就拉源码、打补丁、编译并发布 core-vX
+          END=$((SECONDS + 20700))
+          FAILED_VERSION=""
+          FORCE_DONE=0
+          echo "补丁内核监听启动：$(date -u +%FT%TZ)，本轮最长运行约 5 小时 45 分钟"
+          while [ "$SECONDS" -lt "$END" ]; do
+            echo "===== [$(date -u +%FT%TZ)] 查询上游最新版本 ====="
+            ERR=$(mktemp)
+            VERSION=$(curl -fsSL --max-time 20 -A 'magpie-core-watcher' https://usemagpie.ai/api/latest 2>"$ERR" \
+              | python3 -c 'import json,sys
+try:
+  print(str(json.load(sys.stdin).get("version","")).strip())
+except Exception:
+  print("")' 2>>"$ERR")
+            if [ -z "$VERSION" ]; then
+              echo "::warning title=上游版本检查失败::$(tr '\n' ' ' < "$ERR" | cut -c1-300)"
+              rm -f "$ERR"
+              sleep 30
+              continue
+            fi
+            rm -f "$ERR"
+            TAG="v$VERSION"
+            COMMIT=$(git ls-remote https://github.com/yetone/magpie.git "refs/tags/$TAG^{}" | awk '{print $1}' | head -1)
+            if [ -z "$COMMIT" ]; then
+              COMMIT=$(git ls-remote https://github.com/yetone/magpie.git "refs/tags/$TAG" | awk '{print $1}' | head -1)
+            fi
+            if [ -z "$COMMIT" ]; then
+              echo "::warning title=上游标签尚未出现::上游 $VERSION 的 git tag $TAG 暂未出现，稍后重试"
+              sleep 30
+              continue
+            fi
+
+            NEED=1
+            if gh release view "core-v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              if [ "$FORCE" = "true" ] && [ "$FORCE_DONE" = "0" ]; then
+                echo "force=true：重建并替换 core-v$VERSION"
+              else
+                NEED=0
+              fi
+            fi
+            if [ "$NEED" = "0" ]; then
+              echo "上游 $VERSION 的补丁内核已发布（core-v$VERSION），继续等待下一个版本"
+              FAILED_VERSION=""
+              sleep 35
+              continue
+            fi
+            if [ "$FAILED_VERSION" = "$VERSION" ]; then
+              echo "::warning title=补丁内核构建失败::$VERSION 在本次监听中已构建失败（补丁冲突/编译错误），等待上游新版本或下一轮监听重试；详情见本次运行日志"
+              sleep 35
+              continue
+            fi
+            if [ $((END - SECONDS)) -lt 600 ]; then
+              echo "临近本轮监听结束（剩余 $((END - SECONDS)) 秒），把 $VERSION 留给下一轮监听构建"
+              break
+            fi
+
+            BUILD="$RUNNER_TEMP/core-$VERSION"
+            rm -rf "$BUILD"
+            mkdir -p "$BUILD"
+            echo "发现待构建版本 $VERSION（上游提交 $COMMIT），开始拉取源码、打补丁、编译"
+            if ! (
+              set -eu
+              cd "$BUILD"
+              git init -q
+              git remote add origin https://github.com/yetone/magpie.git
+              git fetch -q --depth 1 origin "$COMMIT"
+              git checkout -q FETCH_HEAD
+              echo "上游提交：$(git log -1 --format='%H %ci %s')"
+              git apply --verbose "$GITHUB_WORKSPACE/patches/magpie-plugin-upgrade.patch"
+              make assets-pack
+              mkdir -p out
+              CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" \
+              CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
+              go build -tags "nogui packedassets" -trimpath \
+                -ldflags="-s -w -checklinkname=0 -X main.version=$VERSION" \
+                -o out/magpie-core-arm64-android .
+              (strings out/magpie-core-arm64-android | grep -q "npmNewest" && \
+               strings out/magpie-core-arm64-android | grep -q "is in node_modules; wrote" && \
+               strings out/magpie-core-arm64-android | grep -q "MAGPIE_SHELL_BUILD" && \
+               strings out/magpie-core-arm64-android | grep -q "no-store, no-cache, must-revalidate" && \
+               grep -aq "更新没有生效" out/magpie-core-arm64-android) || { echo "ERROR: plugin upgrade patch missing from built core"; exit 1; }
+              chmod +x out/magpie-core-arm64-android
+              ls -lh out/magpie-core-arm64-android
+              sha256sum out/magpie-core-arm64-android
+              xz -6 -T0 -c out/magpie-core-arm64-android > out/magpie-core-arm64-android.xz
+              xz -t out/magpie-core-arm64-android.xz
+              ls -lh out/magpie-core-arm64-android.xz
+              sha256sum out/magpie-core-arm64-android.xz
+              NOTES=$(curl -fsSL --max-time 20 https://usemagpie.ai/api/latest 2>/dev/null \
+                | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("notes",""))
+except Exception: pass' || true)
+              {
+                echo "Magpie Android 外壳自动构建的补丁内核 v$VERSION（上游 yetone/magpie $COMMIT），仅 arm64-v8a。"
+                echo "已包含 magpie-plugin-upgrade 补丁，外壳「下载并安装」直接下载此资产。"
+                echo
+                echo "$NOTES"
+              } > "$BUILD/notes.md"
+            ); then
+              echo "::error title=补丁内核构建失败::上游 $VERSION（$COMMIT）拉取源码/打补丁/编译失败，详细错误见上方日志；等待上游新版本或下一轮监听重试"
+              FAILED_VERSION="$VERSION"
+              rm -rf "$BUILD"
+              sleep 30
+              continue
+            fi
+
+            if gh release view "core-v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release delete "core-v$VERSION" -R "$GITHUB_REPOSITORY" -y --cleanup-tag
+              sleep 2
+            fi
+            if ! gh release create "core-v$VERSION" \
+                "$BUILD/out/magpie-core-arm64-android" "$BUILD/out/magpie-core-arm64-android.xz" \
+                --title "Magpie 补丁内核 v${VERSION} (arm64-v8a)" \
+                --notes-file "$BUILD/notes.md"; then
+              echo "::error title=补丁内核发布失败::core-v$VERSION 上传 Release 失败，稍后重试"
+              sleep 45
+              continue
+            fi
+            echo "已发布补丁内核 core-v$VERSION（上游 $VERSION）"
+            if [ "$FORCE" = "true" ]; then FORCE_DONE=1; fi
+            FAILED_VERSION=""
+            rm -rf "$BUILD"
+            sleep 10
+          done
+          echo "本轮监听结束：$(date -u +%FT%TZ)，下一次任务会接续监听"
