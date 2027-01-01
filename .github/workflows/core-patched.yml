@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 # 只允许一个监听任务在跑，并保留一个排队任务：当前任务到 6 小时上限退出后，排队任务立即接续
 concurrency:
@@ -167,4 +168,21 @@ jobs:
             rm -rf "$BUILD"
             sleep 10
           done
-          echo "本轮监听结束：$(date -u +%FT%TZ)，下一次任务会接续监听"
+          echo "本轮监听结束：$(date -u +%FT%TZ)，准备排队下一轮监听"
+
+      - name: 主动排队下一轮监听（防止 schedule 延迟造成空窗）
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          QUEUED=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/core-patched.yml/runs?status=queued&per_page=1" --jq '.total_count' 2>/dev/null || echo 0)
+          if [ "${QUEUED:-0}" != "0" ]; then
+            echo "已有排队中的监听任务（$QUEUED），无需重复排队"
+            exit 0
+          fi
+          if gh workflow run core-patched.yml -R "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}"; then
+            echo "已主动排队下一轮监听任务"
+          else
+            echo "::warning title=下一轮监听排队失败::自动排队下一轮监听失败，将依赖 schedule 兜底"
+          fi
